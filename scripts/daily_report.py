@@ -1356,7 +1356,7 @@ function renderBili() {
     + '<div class="table-label">按代理商</div>'
     + '<div class="table-wrap agent-summary-wrap"><table><thead><tr><th>代理商</th><th>花费</th><th>CTR</th><th>CPM</th><th>表单（量/成本）</th><th>有效线索（量/成本）</th><th>加粉（量/成本）</th></tr></thead><tbody>' + agentRows + '</tbody></table></div>'
     + '<div class="table-label">Top 素材（有线索 / 可排序）</div>'
-    + '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>标题</th><th>花费</th><th>CTR</th><th>CPM</th><th>表单（量/成本）</th><th>有效线索（量/成本）</th><th>加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + matRows + '</tbody></table></div>';
+    + '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>标题</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + matRows + '</tbody></table></div>';
   initSortableTable('bili-mat-table');
 }
 
@@ -1433,8 +1433,9 @@ function initSortableTable(tableId) {
       const tbody = table.querySelector('tbody');
       const rows = Array.from(tbody.querySelectorAll('tr'));
       rows.sort(function(a, b) {
-        const va = a.cells[col] ? a.cells[col].textContent.replace(/[¥,%]/g,'').trim() : '';
-        const vb = b.cells[col] ? b.cells[col].textContent.replace(/[¥,%]/g,'').trim() : '';
+        const ca = a.cells[col], cb = b.cells[col];
+        const va = ca ? ca.textContent.replace(/[¥,%]/g,'').trim() : '';
+        const vb = cb ? cb.textContent.replace(/[¥,%]/g,'').trim() : '';
         const na = parseFloat(va), nb = parseFloat(vb);
         const cmp = isNaN(na) || isNaN(nb) ? va.localeCompare(vb,'zh') : na - nb;
         return asc ? cmp : -cmp;
