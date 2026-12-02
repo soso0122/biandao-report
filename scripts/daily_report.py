@@ -228,6 +228,7 @@ BILIBILI_AGENTS = {
     '4217725': '六月', '4109939': '六月', '4569704': '六月', '4100084': '六月',
     '4542870': '墨幸', '4541275': '墨幸', '4631746': '墨幸',
     '4631174': '墨幸', '4641480': '墨幸', '4641479': '墨幸',
+    '4754131': '自投放',
 }
 
 def get_bili_agent(account_id):
@@ -246,6 +247,7 @@ def load_bilibili(mmdd):
             continue
         raw.append({
             'title': re.sub(r'\{area,[^}]+\}', '', (r.get('标题内容') or '')).strip(),
+            'bvid': (r.get('bvid') or '').strip(),
             'account': (r.get('账户名称') or '').strip(),
             'account_id': (r.get('账户ID') or '').strip(),
             'agent': get_bili_agent(r.get('账户ID','')),
@@ -460,6 +462,34 @@ def _bili_day(rows, raw):
         'wx_cnt': r['wx_cnt'], 'wx_cost': round(r['wx_cost'],2),
     } for r in sorted([x for x in rows if x['lead_cnt'] > 0 or x['wx_cnt'] > 0 or x['form_cnt'] > 0],
                       key=lambda x: -x['spend'])[:30]]
+    # 按稿件（bvid）聚合：同一稿件挂多个标题，稿件维度更贴近真实素材
+    by_bvid = {}
+    for r in (raw or []):
+        b = r.get('bvid', '')
+        if not b:
+            continue
+        m = by_bvid.setdefault(b, {'bvid': b, 'spend': 0, 'imp': 0, 'clicks': 0,
+                                   'form_cnt': 0, 'lead_cnt': 0, 'wx_cnt': 0,
+                                   'titles': set(), 'agents': set(), 'video_url': ''})
+        m['spend'] += r['spend']
+        m['imp'] += r['imp']
+        m['clicks'] += r['clicks']
+        m['form_cnt'] += r['form_cnt']
+        m['lead_cnt'] += r['lead_cnt']
+        m['wx_cnt'] += r['wx_cnt']
+        m['titles'].add(r['title'])
+        m['agents'].add(r['agent'])
+        m['video_url'] = m['video_url'] or r.get('video_url', '')
+    top_bvid = [{
+        'bvid': m['bvid'], 'titles': sorted(m['titles']), 'agents': sorted(m['agents']),
+        'video_url': m['video_url'],
+        'spend': round(m['spend'],2), 'imp': round(m['imp'],0), 'clicks': round(m['clicks'],0),
+        'ctr': round(m['clicks']/m['imp']*100, 2) if m['imp'] else 0,
+        'cpm': round(m['spend']/m['imp']*1000, 2) if m['imp'] else 0,
+        'form_cnt': m['form_cnt'], 'form_cost': round(m['spend']/m['form_cnt'], 2) if m['form_cnt'] else 0,
+        'lead_cnt': m['lead_cnt'], 'lead_cost': round(m['spend']/m['lead_cnt'], 2) if m['lead_cnt'] else 0,
+        'wx_cnt': m['wx_cnt'], 'wx_cost': round(m['spend']/m['wx_cnt'], 2) if m['wx_cnt'] else 0,
+    } for m in sorted(by_bvid.values(), key=lambda x: -x['spend'])]
     by_agent = {a: {'spend': round(d['spend'],2), 'imp': round(d['imp'],0), 'clicks': round(d['clicks'],0),
                     'form_cnt': d['form_cnt'], 'lead_cnt': d['lead_cnt'], 'wx_cnt': d['wx_cnt']}
                 for a, d in bs['by_agent'].items()}
@@ -473,6 +503,7 @@ def _bili_day(rows, raw):
                   'mat_count': bs['mat_count']},
         'by_agent': by_agent,
         'top': top,
+        'top_bvid': top_bvid,
     }
 
 def _load_kuaishou_group(group_key):
@@ -1276,6 +1307,17 @@ function renderBili() {
     if (d && d.bili) items.push(d.bili.data);
   });
   if (!items.length) { el.innerHTML = '<div class="no-data">⚠️ 所选日期无B站数据</div>'; return; }
+  const BILI_GROUP = window.BILI_GROUP || 'title'; // title / bvid
+  // 稿件聚合（按bvid）
+  const bvMap = new Map();
+  items.forEach(function(d) {
+    (d.top_bvid||[]).forEach(function(r) {
+      if (!bvMap.has(r.bvid)) bvMap.set(r.bvid, {bvid:r.bvid, titles:r.titles, agents:r.agents, video_url:r.video_url, spend:0, imp:0, clicks:0, form_cnt:0, lead_cnt:0, wx_cnt:0});
+      const o = bvMap.get(r.bvid);
+      o.spend+=r.spend; o.imp+=r.imp; o.clicks+=r.clicks; o.form_cnt+=r.form_cnt; o.lead_cnt+=r.lead_cnt; o.wx_cnt+=r.wx_cnt;
+      o.video_url = o.video_url || r.video_url;
+    });
+  });
   const mMap = new Map();
   items.forEach(function(d) {
     (d.top||[]).forEach(function(r) {
@@ -1286,6 +1328,7 @@ function renderBili() {
     });
   });
   const mats = Array.from(mMap.values()).filter(o=>o.lead_cnt>0||o.wx_cnt>0||o.form_cnt>0).sort((a,b)=>b.spend-a.spend).slice(0,30);
+  const bvids = Array.from(bvMap.values()).sort((a,b)=>b.spend-a.spend);
   const aMap = new Map();
   items.forEach(function(d) {
     Object.keys(d.by_agent||{}).forEach(function(a) {
@@ -1342,7 +1385,30 @@ function renderBili() {
       + '<td class="num"><div class="cell-main">' + fInt(r.wx_cnt) + '</div><div class="cell-cost">' + (r.wx_cnt?fMoney(r.spend/r.wx_cnt):'—') + '</div></td>'
       + '<td>' + prev + '</td></tr>';
   });
+  let bvidRows = '';
+  bvids.forEach(function(r) {
+    const prev = r.video_url ? '<a href="' + esc(r.video_url) + '" target="_blank" class="btn-preview">▶ 预览</a>' : '—';
+    const ctrV = r.imp ? r.clicks/r.imp*100 : 0;
+    const cpmV = r.imp ? r.spend/r.imp*1000 : 0;
+    const label = esc(r.bvid) + '<div style="font-size:10px;color:var(--text-muted)">' + esc((r.titles||[])[0]||'') + (r.titles && r.titles.length>1 ? ' 等' + r.titles.length + '标题' : '') + ' · ' + esc((r.agents||[]).join('/')) + '</div>';
+    bvidRows += '<tr><td style="max-width:340px">' + label + '</td>'
+      + '<td class="num">' + fMoney(r.spend) + '</td>'
+      + '<td class="num">' + ctrV.toFixed(2) + '%</td>'
+      + '<td class="num">' + fMoney(cpmV) + '</td>'
+      + '<td class="num"><div class="cell-main">' + fInt(r.form_cnt) + '</div><div class="cell-cost">' + (r.form_cnt?fMoney(r.spend/r.form_cnt):'—') + '</div></td>'
+      + '<td class="num"><div class="cell-main">' + fInt(r.lead_cnt) + '</div><div class="cell-cost">' + (r.lead_cnt?fMoney(r.spend/r.lead_cnt):'—') + '</div></td>'
+      + '<td class="num"><div class="cell-main">' + fInt(r.wx_cnt) + '</div><div class="cell-cost">' + (r.wx_cnt?fMoney(r.spend/r.wx_cnt):'—') + '</div></td>'
+      + '<td>' + prev + '</td></tr>';
+  });
   const biliMatSub = SELECTED.size === 1 ? (items[0].stats.mat_count + ' 条素材') : '';
+  const groupBtns = '<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">'
+    + '<span style="font-size:12px;font-weight:600;color:var(--text-secondary)">聚合维度</span>'
+    + '<button class="cs-btn' + (BILI_GROUP==='title'?' active':'') + '" data-bg="title" style="font-size:11px;padding:3px 12px">按标题</button>'
+    + '<button class="cs-btn' + (BILI_GROUP==='bvid'?' active':'') + '" data-bg="bvid" style="font-size:11px;padding:3px 12px">按稿件</button>'
+    + '</div>';
+  const matTable = BILI_GROUP === 'bvid'
+    ? '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>稿件（bvid）</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + bvidRows + '</tbody></table></div>'
+    : '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>标题</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + matRows + '</tbody></table></div>';
   el.innerHTML = '<div class="kpi-grid kpi-full">'
     + kpiCard('总花费', fMoney(spend), biliMatSub, dSpend)
     + kpiCard('CTR', fPct(ctr), null, dCtr)
@@ -1355,9 +1421,16 @@ function renderBili() {
     + '</div>'
     + '<div class="table-label">按代理商</div>'
     + '<div class="table-wrap agent-summary-wrap"><table><thead><tr><th>代理商</th><th>花费</th><th>CTR</th><th>CPM</th><th>表单（量/成本）</th><th>有效线索（量/成本）</th><th>加粉（量/成本）</th></tr></thead><tbody>' + agentRows + '</tbody></table></div>'
-    + '<div class="table-label">Top 素材（有线索 / 可排序）</div>'
-    + '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>标题</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + matRows + '</tbody></table></div>';
+    + '<div class="table-label">Top 素材（可排序）</div>'
+    + groupBtns
+    + matTable;
   initSortableTable('bili-mat-table');
+  el.querySelectorAll('[data-bg]').forEach(function(b){
+    b.addEventListener('click', function(){
+      window.BILI_GROUP = b.dataset.bg;
+      renderBili();
+    });
+  });
 }
 
 // ── 日期选择 ──

@@ -226,57 +226,71 @@ def main():
         writes_ab = []     # (rn, [A,B,C,D,E,F,G]) 仅当该行 B 列为空时回填 A–G 区
         unmatched = []     # 台账有、粘贴无
         matched = []       # 本次粘贴匹配到的行号
+
+        def sig5(idstr):
+            """石墨 L 列存科学计数法截断值，前5位有效数字可靠（前6位可能进位）"""
+            return idstr.strip().rstrip("0")[:5]
+
+        # ---- 两阶段匹配：先按 ID 前5位有效数字精确对应，再名称兜底（且不重复占用）----
+        assigned = {}      # sheet行号 -> 粘贴条目
+        used_ids = set()   # 已被占用的粘贴条目ID
+        for s in rows:
+            if not paste:
+                break
+            cand = p_map.get(s["norm"], [])
+            if not cand and not s["norm"].startswith("AI修复"):
+                cand = p_map.get("AI修复" + s["norm"], [])
+            if not cand:
+                continue
+            unused = [c for c in cand if c["id"] not in used_ids]
+            by_id = [c for c in unused if sig5(c["id"]) == sig5(s["id"])]
+            if len(by_id) == 1:
+                assigned[s["rn"]] = by_id[0]
+                used_ids.add(by_id[0]["id"])
+        for s in rows:
+            if s["rn"] in assigned or not paste:
+                continue
+            cand = p_map.get(s["norm"], [])
+            if not cand and not s["norm"].startswith("AI修复"):
+                cand = p_map.get("AI修复" + s["norm"], [])
+            if not cand:
+                continue
+            unused = [c for c in cand if c["id"] not in used_ids]
+            if len(unused) == 1:                      # 剩余唯一才兜底，避免同名旧行被新版覆盖
+                assigned[s["rn"]] = unused[0]
+                used_ids.add(unused[0]["id"])
+
         for s in rows:
             h_new = s["H"]          # 默认维持现状
-            if paste:      # 有粘贴才推 H 列
+            hit = assigned.get(s["rn"])
+            if hit is not None:
+                matched.append(s["rn"])
+                h_new = hit["links"] or ""
+                # B 列为空时回填 A–G 区（家长 sheet 场景）
+                if not s["B_raw"]:
+                    created = hit["created"] or ""
+                    dur = hit["dur"] if hit["dur"] else "-"
+                    src = hit["source"] or "本地上传"
+                    writes_ab.append((s["rn"], [
+                        created,                    # A 上传日期
+                        hit["norm"],                # B 视频名称
+                        hit["status"],              # C 审核状态
+                        created,                    # D 创建时间
+                        dur,                        # E 时长
+                        src,                        # F 视频来源
+                        "原创；-",                  # G 视频素材评价
+                    ]))
+                if h_new != s["H"]:
+                    writes.append((s["rn"], h_new))
+            elif paste:
                 cand = p_map.get(s["norm"], [])
                 if not cand and not s["norm"].startswith("AI修复"):
                     cand = p_map.get("AI修复" + s["norm"], [])
                 if not cand:
                     unmatched.append(s)
-                    continue        # 增量模式：未匹配的行不写（保留原值）
-                matched.append(s["rn"])
-                if len(cand) == 1:
-                    hit = cand[0]
                 else:
-                    # 多条候选：按视频ID最长公共前缀唯一匹配
-                    prefs = []
-                    for c in cand:
-                        plen = 0
-                        for a, b in zip(s["id"], c["id"]):
-                            if a == b:
-                                plen += 1
-                            else:
-                                break
-                        prefs.append((plen, c))
-                    prefs.sort(key=lambda x: -x[0])
-                    if prefs[0][0] > prefs[1][0]:                       # 最长前缀唯一
-                        hit = prefs[0][1]
-                    elif len({p[1]["links"] for p in prefs}) == 1:      # 关联值相同，写谁一样
-                        hit = prefs[0][1]
-                    else:
-                        hit = None
-                        h_new = "❓待定"
-                        print(f"  ⚠️ 行{s['rn']} {s['norm']} 多条候选且无法按ID区分，标记待定："
-                              + " ".join(f"{c['id']}({c['links']})" for c in cand))
-                if hit is not None:
-                    h_new = hit["links"] or ""
-                    # B 列为空时回填 A–G 区（家长 sheet 场景）
-                    if not s["B_raw"]:
-                        created = hit["created"] or ""
-                        dur = hit["dur"] if hit["dur"] else "-"
-                        src = hit["source"] or "本地上传"
-                        writes_ab.append((s["rn"], [
-                            created,                    # A 上传日期
-                            hit["norm"],                # B 视频名称
-                            hit["status"],              # C 审核状态
-                            created,                    # D 创建时间
-                            dur,                        # E 时长
-                            src,                        # F 视频来源
-                            "原创；-",                  # G 视频素材评价
-                        ]))
-                if h_new != s["H"]:
-                    writes.append((s["rn"], h_new))
+                    # 有同名候选但都被 ID 匹配占用了 → 旧版本行，保留原值不覆盖
+                    pass
 
             # I 上传卡审：C列审核状态 = 审核未通过 → 1
             i_val = "1" if s["C"] == "审核未通过" else ""
