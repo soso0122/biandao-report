@@ -245,9 +245,19 @@ def load_bilibili(mmdd):
         spend = safe_float(r.get('总花费'))
         if spend <= 0:
             continue
+        # 稿件标识：优先 bvid 列（账户报表口径）；
+        # 创意报表口径无 bvid 列：计划名提取 BV → URL 提取 av 号 → 标题素材ID
+        bvid = (r.get('bvid') or '').strip()
+        if not bvid:
+            m_bv = re.search(r'BV[0-9A-Za-z]+', (r.get('计划名称') or ''))
+            if m_bv:
+                bvid = m_bv.group(0)
+            else:
+                m_av = re.search(r'av(\d+)', (r.get('视频URL') or ''))
+                bvid = ('av' + m_av.group(1)) if m_av else (r.get('标题素材ID') or '').strip()
         raw.append({
             'title': re.sub(r'\{area,[^}]+\}', '', (r.get('标题内容') or '')).strip(),
-            'bvid': (r.get('bvid') or '').strip(),
+            'bvid': bvid,
             'account': (r.get('账户名称') or '').strip(),
             'account_id': (r.get('账户ID') or '').strip(),
             'agent': get_bili_agent(r.get('账户ID','')),
@@ -1401,13 +1411,38 @@ function renderBili() {
       + '<td>' + prev + '</td></tr>';
   });
   const biliMatSub = SELECTED.size === 1 ? (items[0].stats.mat_count + ' 条素材') : '';
-  const groupBtns = '<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">'
+  // 按代理商聚合的稿件/标题计数
+  const agentCntMap = new Map();
+  items.forEach(function(d) {
+    (d.top_bvid||[]).forEach(function(r) {
+      (r.agents||[]).forEach(function(a) {
+        if (!agentCntMap.has(a)) agentCntMap.set(a, new Set());
+        agentCntMap.get(a).add(r.bvid);
+      });
+    });
+  });
+  let agentGroupRows = '';
+  agents.forEach(function([a, o]) {
+    const ctrV = o.imp ? o.clicks/o.imp*100 : 0;
+    const cpmV = o.imp ? o.spend/o.imp*1000 : 0;
+    const cnt = agentCntMap.has(a) ? agentCntMap.get(a).size : 0;
+    agentGroupRows += '<tr><td><strong>' + esc(a) + '</strong></td><td class="num">' + fMoney(o.spend) + '</td>'
+      + '<td class="num">' + ctrV.toFixed(2) + '%</td><td class="num">' + fMoney(cpmV) + '</td>'
+      + '<td class="num"><div class="cell-main">' + fInt(o.form_cnt) + '</div><div class="cell-cost">' + (o.form_cnt?fMoney(o.spend/o.form_cnt):'—') + '</div></td>'
+      + '<td class="num"><div class="cell-main">' + fInt(o.lead_cnt) + '</div><div class="cell-cost">' + (o.lead_cnt?fMoney(o.spend/o.lead_cnt):'—') + '</div></td>'
+      + '<td class="num"><div class="cell-main">' + fInt(o.wx_cnt) + '</div><div class="cell-cost">' + (o.wx_cnt?fMoney(o.spend/o.wx_cnt):'—') + '</div></td>'
+      + '<td class="num">' + cnt + ' 稿件</td></tr>';
+  });
+  const groupBtns = '<div class="bili-group-btns" style="display:flex;align-items:center;gap:6px;margin-bottom:8px">'
     + '<span style="font-size:12px;font-weight:600;color:var(--text-secondary)">聚合维度</span>'
     + '<button class="cs-btn' + (BILI_GROUP==='title'?' active':'') + '" data-bg="title" style="font-size:11px;padding:3px 12px">按标题</button>'
     + '<button class="cs-btn' + (BILI_GROUP==='bvid'?' active':'') + '" data-bg="bvid" style="font-size:11px;padding:3px 12px">按稿件</button>'
+    + '<button class="cs-btn' + (BILI_GROUP==='agent'?' active':'') + '" data-bg="agent" style="font-size:11px;padding:3px 12px">按渠道</button>'
     + '</div>';
   const matTable = BILI_GROUP === 'bvid'
     ? '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>稿件（bvid）</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + bvidRows + '</tbody></table></div>'
+    : BILI_GROUP === 'agent'
+    ? '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>渠道（代理商）</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>稿件数</th></tr></thead><tbody>' + agentGroupRows + '</tbody></table></div>'
     : '<div class="table-wrap"><table id="bili-mat-table"><thead><tr><th>标题</th><th class="sortable sort-desc" data-col="1">花费</th><th class="sortable" data-col="2">CTR</th><th class="sortable" data-col="3">CPM</th><th class="sortable" data-col="4">表单（量/成本）</th><th class="sortable" data-col="5">有效线索（量/成本）</th><th class="sortable" data-col="6">加粉（量/成本）</th><th>预览</th></tr></thead><tbody>' + matRows + '</tbody></table></div>';
   el.innerHTML = '<div class="kpi-grid kpi-full">'
     + kpiCard('总花费', fMoney(spend), biliMatSub, dSpend)
@@ -1698,6 +1733,7 @@ with sync_playwright() as p:
     page.wait_for_timeout(500)
     page.evaluate('''
         document.getElementById("date-picker").style.display = "none";
+        document.querySelectorAll(".bili-group-btns").forEach(function(el) {{ el.style.display = "none"; }});
         document.querySelectorAll(".table-wrap").forEach(function(el) {{
             if (!el.classList.contains("agent-summary-wrap")) el.style.display = "none";
         }});
