@@ -756,7 +756,7 @@ body{background:var(--bg);color:var(--text);font-size:14px;line-height:1.5}
   border-radius:16px;padding:4px 14px;font-size:12px;font-weight:600;cursor:pointer;transition:all .12s}
 .cs-btn:hover{border-color:var(--primary-light);color:var(--primary)}
 .cs-btn.active{background:var(--primary);border-color:var(--primary);color:#fff}
-.guide-cmp-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+.guide-cmp-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:10px}
 .guide-cmp-cell{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;text-align:center}
 .guide-cmp-cell .cc-label{font-size:10px;color:var(--text-muted);margin-bottom:4px;white-space:nowrap}
 .guide-cmp-cell .cc-val{font-size:13px;font-weight:700;font-family:monospace;line-height:1.3}
@@ -958,6 +958,7 @@ function renderGuideCompare(dates){
   const ctr = t => t.imp ? t.click/t.imp*100 : 0;
   const cvr = t => t.click ? t.conv/t.click*100 : 0;
   const deep = t => t.conv ? t.gq/t.conv*100 : 0;
+  const cpaGao = t => t.gq ? t.spend/t.gq : 0;
   const rows = [
     ['消耗', fMoney(j.spend), fMoney(k.spend)],
     ['转化数', fInt(j.conv), fInt(k.conv)],
@@ -965,6 +966,7 @@ function renderGuideCompare(dates){
     ['CPA', '¥'+cpa(j).toFixed(2), '¥'+cpa(k).toFixed(2)],
     ['高潜成交', fInt(j.gq), fInt(k.gq)],
     ['深转率', deep(j).toFixed(1)+'%', deep(k).toFixed(1)+'%'],
+    ['CPA（成交）', '¥'+cpaGao(j).toFixed(2), '¥'+cpaGao(k).toFixed(2)],
   ];
   grid.innerHTML = rows.map(function(r){
     return '<div class="guide-cmp-cell">'
@@ -1076,6 +1078,9 @@ function renderGuide() {
   const dCpa   = deltaPair(cpa,   pCpa,   'money');
   const dGao   = deltaPair(gao,   pGao,   'int');
   const dDeep  = deltaPair(deep,  pDeep,  'pct');
+  const cap = gao ? spend/gao : 0;
+  const pCap = pGao ? (pSpend != null ? pSpend/pGao : null) : null;
+  const dCap  = deltaPair(cap, pCap, 'money');
 
   let personRows = '';
   persons.forEach(function([p, o]) {
@@ -1146,6 +1151,7 @@ function renderGuide() {
         : GUIDE_CH === 'parent'
         ? kpiCard('深转率', fPct(deep), '高潜/转化', dDeep, true)
         : kpiCard('深转率', fPct(deep), GUIDE_CH === 'all' ? (hasJuliang ? '巨量+快手回传合计' : '快手回传') : '高潜/转化', dDeep, true))
+    + kpiCard('CPA（成交）', fMoney(gao ? spend/gao : 0), '总花费/高潜', dCap)
     + '</div>'
     + (GUIDE_CH === 'parent' ? '<div class="no-data" style="padding:8px;text-align:left;color:var(--text-muted)">快手-家长数据单独展示，不计入快手-学生渠道</div>' : '')
     + jlMatTable

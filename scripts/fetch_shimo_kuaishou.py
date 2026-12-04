@@ -46,7 +46,7 @@ SHEET_MAT_HOURLY_P = "素材表现-分时（家长）"
 SHEET_DAILY_RECORD_P = "当日数据记录-家长"
 SHEET_LEDGER_P = "拒审台账-家长"        # 家长台账（单 sheet，2026-11-22 用户新增）
 
-PAGE_ROWS = 150          # 32 列 × 150 行 = 4800 单元格 < 5000 上限
+PAGE_ROWS = 100          # 32 列 × 100 行 = 3200 单元格（大表+API波动时比150行更稳）
 COL_END = "AF"           # 覆盖到 32 列
 
 
@@ -105,7 +105,7 @@ class ShimoClient:
 
     def post(self, body):
         subprocess.run(
-            ["curl", "-s", "-m", "60", "-X", "POST",
+            ["curl", "-s", "-m", "120", "-X", "POST",
              f"{MCP_BASE}/message?sessionId={self.sid}",
              "-H", f"Authorization: Bearer {self.token}",
              "-H", "Content-Type: application/json",
@@ -153,7 +153,7 @@ class ShimoClient:
         if self.proc:
             self.proc.kill()
 
-    def call(self, name, args, timeout=90):
+    def call(self, name, args, timeout=180):
         msg_id = int(time.time() * 1000) % 100000
         self.post({"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
                    "params": {"name": name, "arguments": args}})
@@ -320,7 +320,7 @@ def process_project(client, cfg):
                     continue
                 if isinstance(v0, str):
                     s = str(v0).strip()
-                    if not s or "日期" in s or "总计" in s:
+                    if not s or "日期" in s or "总计" in s or "后台数据" in s or "销售反馈" in s:
                         continue
                     if s.replace(".", "", 1).isdigit():   # 字符串形式的Excel序列日期
                         d = excel_dt(float(s))
@@ -405,7 +405,9 @@ def process_project(client, cfg):
                 h_recs = parse_rows(h_header, h_rows)
                 for r in h_recs:
                     dt_str = r.get("分时", "")
-                    dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+                    dt = excel_dt(dt_str) if isinstance(dt_str, str) else excel_dt(dt_str)
+                    if dt is None:
+                        continue
                     d, h = dt.strftime("%Y-%m-%d"), hour_of(dt)
                     m = hourly_acc.setdefault(aid, {}).setdefault(d, {}).setdefault(h, zero_m())
                     add_m(m, r)
@@ -418,7 +420,9 @@ def process_project(client, cfg):
                 m_recs = parse_rows(m_header, m_rows)
                 for r in m_recs:
                     dt_str = r.get("分时", "")
-                    dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+                    dt = excel_dt(dt_str) if isinstance(dt_str, str) else excel_dt(dt_str)
+                    if dt is None:
+                        continue
                     d, h = dt.strftime("%Y-%m-%d"), hour_of(dt)
                     q = hourly_mat.setdefault(aid, {}).setdefault(d, {}).setdefault(h, zero_q())
                     imp = fnum(r.get("曝光数"))
