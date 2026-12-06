@@ -28,6 +28,13 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 OUT_JSON = DATA_DIR / "kuaishou_shimo_data.json"
+STATE_FILE = DATA_DIR / "kuaishou_fetch_state.json"   # 增量拉取的行缓存（原始行）
+
+# 增量拉取：分日/分时表是「只追加」的累计快照，历史行不会改。
+# 上次已读行缓存于 STATE_FILE，下次只从表尾回退 BACK_OFFSET 行继续读，
+# 大幅减少石墨 API 请求（分时表 1.7 万行全量要 170+ 页，增量只要几页）。
+# 台账/当日记录会回溯修改（关联创意状态更新、出单回传补录），仍每次全量读。
+BACK_OFFSET = 60
 
 FILE_GUID = "3O8pG2xayV1rhLnp"
 SHEET_ACC_DAILY = "账户表现-分日（跨账户）"
@@ -182,9 +189,20 @@ class ShimoClient:
             return None, txt[:300]
 
 
-def read_sheet(client, sheet):
-    """整表读取，返回 (header, rows)。表不存在返回 (None, None)。"""
-    vals, err = client.read_range(sheet, f"A1:{COL_END}1")
+def read_page_with_retry(client, sheet, rng, tries=3):
+    """读一页，失败间隔重试（网络波动时避免整表失败）。"""
+    err = "无响应"
+    for _ in range(tries):
+        vals, err = client.read_range(sheet, rng)
+        if err is None and vals is not None:
+            return vals, None
+        time.sleep(8)
+    return None, err
+
+
+def read_sheet_from(client, sheet, start):
+    """从第 start 行（物理行号，1 起）开始读到表尾。返回 (header, rows)。"""
+    vals, err = read_page_with_retry(client, sheet, f"A1:{COL_END}1")
     if err:
         return None, err
     if not vals:
@@ -194,9 +212,9 @@ def read_sheet(client, sheet):
 
     rows = []
     seen = set()
-    start = 2
+    s = start
     while True:
-        vals, err = client.read_range(sheet, f"A{start}:{COL_END}{start + PAGE_ROWS - 1}")
+        vals, err = read_page_with_retry(client, sheet, f"A{s}:{COL_END}{s + PAGE_ROWS - 1}")
         if err:
             return None, err
         if not vals:
@@ -210,8 +228,146 @@ def read_sheet(client, sheet):
             rows.append(v)
         if len(page_rows) < PAGE_ROWS:
             break
-        start += PAGE_ROWS
+        s += PAGE_ROWS
     return header, rows
+
+
+def dedupe_rows(rows):
+    seen = set()
+    out = []
+    for v in rows:
+        sig = tuple("" if x is None else str(x)[:80] for x in v)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(v)
+    return out
+
+
+def read_sheet(client, sheet):
+    """整表读取，返回 (header, rows)。表不存在返回 (None, None)。"""
+    return read_sheet_from(client, sheet, 2)
+
+
+def load_state():
+    if STATE_FILE.exists():
+        try:
+            return json.load(open(STATE_FILE, encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+
+def read_cached(client, sheet, cache, mutable=False):
+    """读取 sheet：mutable（台账/当日记录，会回溯修改）每次全量读；
+    分日/分时等 append-only 表走增量——缓存上次原始行，只从表尾回退 BACK_OFFSET 行续读再合并，
+    历史行数越多省得越多（分时表全量 170+ 页 → 增量几页）。"""
+    if mutable:
+        return read_sheet(client, sheet)
+    if sheet not in cache:
+        header, rows = read_sheet(client, sheet)
+        if header is not None:
+            cache[sheet] = {"header": header, "rows": rows}
+        return header, rows
+    prev = cache[sheet]
+    old_rows = prev["rows"]
+    start = max(2, len(old_rows) + 1 - BACK_OFFSET)
+    header, new_rows = read_sheet_from(client, sheet, start)
+    if header is None:
+        # 增量读失败（网络等）：回退全量读
+        print(f"[增量] {sheet} 增量读失败（{new_rows[:60]}），回退全量读")
+        header, rows = read_sheet(client, sheet)
+        if header is not None:
+            cache[sheet] = {"header": header, "rows": rows}
+        return header, rows
+    merged = dedupe_rows(old_rows + new_rows)
+    if len(merged) < len(old_rows):
+        # 表被清空/重置：全量重读
+        print(f"[增量] {sheet} 合并后行数下降（{len(old_rows)}→{len(merged)}），可能重置，全量重读")
+        header, rows = read_sheet(client, sheet)
+        if header is not None:
+            cache[sheet] = {"header": header, "rows": rows}
+        return header, rows
+    print(f"[增量] {sheet}: 缓存{len(old_rows)}行 → 新读{len(new_rows)}行 → 合并{len(merged)}行")
+    cache[sheet] = {"header": header, "rows": merged}
+    return header, merged
+
+
+def read_daily_sheet(client, sheet, cache):
+    """分日表读取 + 脏读防御。网络波动时石墨 API 会串页/串表，
+    分日表可能读回分时行（分日列=带小数序列号）或空列行。
+    读回后校验「分日」列：空值或带小数浮点占比 > 50% 视为脏读，
+    清缓存重读整表（最多 3 次），仍脏则返回错误（上层中止，不写坏 JSON）。"""
+    for attempt in range(3):
+        header, rows = read_cached(client, sheet, cache)
+        if header is None:
+            return None, rows
+        try:
+            dcol = header.index("分日")
+        except ValueError:
+            return header, rows
+        total = bad = 0
+        for r in rows:
+            total += 1
+            if dcol >= len(r) or r[dcol] is None:
+                bad += 1
+            elif isinstance(r[dcol], float) and r[dcol] % 1 != 0:
+                bad += 1
+        if total == 0 or bad / total > 0.5:
+            print(f"[脏读防御] {sheet} 可疑数据（{bad}/{total} 行异常），清缓存重读整表（第{attempt+1}次）")
+            cache.pop(sheet, None)
+            time.sleep(5)
+            continue
+        return header, rows
+    return None, f"{sheet} 连续 3 次读回异常数据，中止（避免写入错误数据）"
+
+
+def read_hourly_verified(client, sheet, cache, expect):
+    """分时表读取 + 对账校验。串页脏读行数不变、分时列格式正常，无法靠格式识别，
+    只能与分日表对账：按日期汇总分时转化数，与 expect[date]（分日表转化）对比。
+    差异超容差（或分时有转化而分日为0、分日有而分时无）→ 清缓存重读整表，最多3次。
+    expect: {date: 分日转化合计}"""
+    for attempt in range(3):
+        header, rows = read_cached(client, sheet, cache)
+        if header is None:
+            return None, rows
+        try:
+            tcol = header.index("分时")
+            cvcol = header.index("转化数(计费时间)")
+        except ValueError:
+            return header, rows
+        sums = {}
+        for r in rows:
+            tv = r[tcol] if tcol < len(r) else None
+            dt = excel_dt(tv) if tv is not None else None
+            if dt is None:
+                continue
+            d = dt.strftime("%Y-%m-%d")
+            sums[d] = sums.get(d, 0) + (fnum(r[cvcol]) if cvcol < len(r) else 0)
+        bad = []
+        for d, s in sums.items():
+            e = expect.get(d)
+            if e is None:
+                if s > 0:
+                    bad.append((d, 0, s))
+                continue
+            tol = max(2.0, e * 0.05)
+            if abs(s - e) > tol:
+                bad.append((d, e, s))
+        for d, e in expect.items():
+            if d not in sums and e > 0:
+                bad.append((d, e, 0))
+        if bad:
+            print(f"[分时校验] {sheet} 与分日对账不符 {bad[:3]}，清缓存重读整表（第{attempt+1}次）")
+            cache.pop(sheet, None)
+            time.sleep(3)
+            continue
+        return header, rows
+    return None, f"{sheet} 分时对账连续 3 次失败，中止"
 
 
 def parse_rows(header, rows):
@@ -266,19 +422,21 @@ def add_m(target, rec):
             target[k] += fnum(rec[col])
 
 
-def process_project(client, cfg):
+def process_project(client, cfg, cache):
     """处理一个项目的全部 sheet → payload dict。cfg 含各 sheet 名与台账配置。"""
-    header_acc, rows_acc = read_sheet(client, cfg["acc_daily"])
-    header_mat, rows_mat = read_sheet(client, cfg["mat_daily"])
-    # 「当日数据记录」：天级汇总（用户留存），取「销售反馈-出单」=深转真实回传
-    header_rec, rows_rec = read_sheet(client, cfg["daily_record"])
+    header_acc, rows_acc = read_daily_sheet(client, cfg["acc_daily"], cache)
+    header_mat, rows_mat = read_daily_sheet(client, cfg["mat_daily"], cache)
+    # 「当日数据记录」：天级汇总（用户留存），取「销售反馈-出单」=深转真实回传。
+    # 出单回传会回溯补录（昨天=8 今天=9 之类），必须每次全量读。
+    header_rec, rows_rec = read_cached(client, cfg["daily_record"], cache, mutable=True)
     if cfg.get("ledger_parent"):
         # 家长项目：单台账
         header_ledger_sub, rows_ledger_sub = None, None
-        header_ledger_main, rows_ledger_main = read_sheet(client, cfg["ledger_parent"])
+        header_ledger_main, rows_ledger_main = read_cached(client, cfg["ledger_parent"], cache, mutable=True)
     else:
-        header_ledger_sub, rows_ledger_sub = read_sheet(client, cfg["ledger_sub"])
-        header_ledger_main, rows_ledger_main = read_sheet(client, cfg["ledger_main"])
+        # 台账关联创意状态会回溯更新，全量读
+        header_ledger_sub, rows_ledger_sub = read_cached(client, cfg["ledger_sub"], cache, mutable=True)
+        header_ledger_main, rows_ledger_main = read_cached(client, cfg["ledger_main"], cache, mutable=True)
     if header_acc is None:
         raise SystemExit(f"读账户分日表失败: {rows_acc}")
     if header_mat is None:
@@ -398,11 +556,21 @@ def process_project(client, cfg):
     acc_hourly_fmt = cfg.get("acc_hourly_fmt")
     mat_hourly_fmt = cfg.get("mat_hourly_fmt")
     for aid in acct_ids:
-            h_header, h_rows = read_sheet(client, acc_hourly_fmt.format(aid) if "{}" in acc_hourly_fmt else acc_hourly_fmt)
+            expect = {}
+            for r in acc_recs:
+                if str(r.get("账户信息ID") or "").strip() == aid:
+                    d = r.get("分日", "")[:10]
+                    if d:
+                        expect[d] = expect.get(d, 0.0) + fnum(r.get("转化数(计费时间)"))
+            h_header, h_rows = read_hourly_verified(client, acc_hourly_fmt.format(aid) if "{}" in acc_hourly_fmt else acc_hourly_fmt, cache, expect)
             if h_header is None:
                 print(f"[石墨] 账户{aid} 无分时账户表，跳过（{h_rows[:80]}）")
             else:
                 h_recs = parse_rows(h_header, h_rows)
+                before = len(h_recs)
+                h_recs = [r for r in h_recs if str(r.get("账户信息ID") or "").strip() in ("", aid)]
+                if len(h_recs) != before:
+                    print(f"[串页防御] 分时账户表{aid} 剔除 {before - len(h_recs)} 行其他账户数据")
                 for r in h_recs:
                     dt_str = r.get("分时", "")
                     dt = excel_dt(dt_str) if isinstance(dt_str, str) else excel_dt(dt_str)
@@ -413,11 +581,16 @@ def process_project(client, cfg):
                     add_m(m, r)
                 print(f"[石墨] 账户{aid} 分时: {len(h_recs)} 行")
 
-            m_header, m_rows = read_sheet(client, mat_hourly_fmt.format(aid) if "{}" in mat_hourly_fmt else mat_hourly_fmt)
+            m_header, m_rows = read_cached(client, mat_hourly_fmt.format(aid) if "{}" in mat_hourly_fmt else mat_hourly_fmt, cache)
             if m_header is None:
                 print(f"[石墨] 账户{aid} 无分时素材表，跳过")
             else:
                 m_recs = parse_rows(m_header, m_rows)
+                # 串页防御：分时素材表行内账户ID必须等于本表账户，串入的其他账户行剔除
+                before = len(m_recs)
+                m_recs = [r for r in m_recs if str(r.get("账户信息ID") or "").strip() in ("", aid)]
+                if len(m_recs) != before:
+                    print(f"[串页防御] 分时素材表{aid} 剔除 {before - len(m_recs)} 行其他账户数据")
                 for r in m_recs:
                     dt_str = r.get("分时", "")
                     dt = excel_dt(dt_str) if isinstance(dt_str, str) else excel_dt(dt_str)
@@ -597,6 +770,7 @@ def process_project(client, cfg):
 def main():
     client = ShimoClient()
     client.start()
+    cache = load_state()
     try:
         cfg_student = {
             "name": "student",
@@ -618,9 +792,9 @@ def main():
             "ledger_parent": SHEET_LEDGER_P,
         }
         print("========== 学生项目（快手19元） ==========")
-        student_payload = process_project(client, cfg_student)
+        student_payload = process_project(client, cfg_student, cache)
         print("========== 家长项目（快手0元） ==========")
-        parent_payload = process_project(client, cfg_parent)
+        parent_payload = process_project(client, cfg_parent, cache)
         payload = {
             "source": "shimo",
             "file_guid": FILE_GUID,
@@ -629,6 +803,7 @@ def main():
             "parent": parent_payload,
         }
         OUT_JSON.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        save_state(cache)
         print(f"[OK] {OUT_JSON} ({OUT_JSON.stat().st_size/1024:.0f} KB): "
               f"学生 素材{len(student_payload['materials'])} 日期{student_payload['dates'][0]}~{student_payload['dates'][-1]}; "
               f"家长 素材{len(parent_payload['materials'])} 日期{parent_payload['dates'][0]}~{parent_payload['dates'][-1]}")
