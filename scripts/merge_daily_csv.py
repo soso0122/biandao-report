@@ -55,9 +55,79 @@ def get_account_id(fname):
         if m:
             return m.group(1)
         return ''
+    elif stem.startswith('素材数据_'):
+        # 素材数据报表: 素材数据_账户ID_计划ID_时间.xlsx → 首个下划线后的16位账户ID
+        m = re.search(r'^素材数据_(\d{16,})', stem)
+        if m:
+            return m.group(1)
+        parts = stem.split('_')
+        if len(parts) > 1 and re.fullmatch(r'\d+', parts[1]):
+            return parts[1]
+        return ''
     else:
         # 自投N户-视频库__ 格式
         return fname.split('-')[0]
+
+def read_material_xlsx(path):
+    """读取千川「素材数据」报表 xlsx（按素材聚合，无数据的素材不出现）。
+
+    列: 素材名称/素材内容/素材类型/素材ID/消耗/展示数/点击数/转化数/回访-高潜成交(计费时间)
+    （个别导出带「时间-天」等额外列，按列名取用）
+    缺失列（标签/审核建议/投放情况/播放质量等）留空；可推算的率/成本列补算。
+    注意：素材ID是大整数，不经过 float 转换（会丢精度），pandas int64 直接转字符串。
+    """
+    import pandas as pd
+    df = pd.read_excel(path)
+    rows = []
+
+    def num(v):
+        if v is None or (isinstance(v, float) and v != v):  # NaN
+            return 0.0
+        try:
+            return float(str(v).replace(',', ''))
+        except Exception:
+            return 0.0
+
+    def fmt(v):
+        return f'{v:.2f}' if v else ''
+
+    def fmt_i(v):
+        return f'{v:.0f}' if v else ''
+
+    for _, s in df.iterrows():
+        mid = s.get('素材ID')
+        if isinstance(mid, float) and mid.is_integer():
+            id_str = str(int(mid))
+        elif isinstance(mid, int):
+            id_str = str(mid)
+        else:
+            id_str = str(mid).strip() if mid is not None else ''
+        if id_str in ('', 'None', 'nan'):
+            continue
+        spend = num(s.get('消耗'))
+        show  = num(s.get('展示数'))
+        click = num(s.get('点击数'))
+        conv  = num(s.get('转化数'))
+        gq    = num(s.get('回访-高潜成交(计费时间)'))
+        raw_type = str(s.get('素材类型') or '').strip()
+        mat_type = '图文' if '图文' in raw_type else ('视频' if '视频' in raw_type else '')
+        rows.append({
+            '素材id': id_str,
+            '视频名称': str(s.get('素材名称') or '').strip(),
+            '视频链接': str(s.get('素材内容') or '').strip(),
+            '素材类型': mat_type,
+            '消耗': fmt(spend),
+            '展示数': fmt_i(show),
+            '点击数': fmt_i(click),
+            '点击率(%)': fmt(click / show * 100) if show else '',
+            '平均点击单价(元)': fmt(spend / click) if click else '',
+            '平均千次展现费用(元)': fmt(spend / show * 1000) if show else '',
+            '转化数': fmt_i(conv),
+            '转化成本': fmt(spend / conv) if conv else '',
+            '转化率(%)': fmt(conv / click * 100) if click else '',
+            '回访-高潜成交(计费时间)': fmt_i(gq) if gq else '',
+        })
+    return rows
 
 def main():
     if len(sys.argv) < 2:
@@ -65,12 +135,19 @@ def main():
         sys.exit(1)
     mmdd = sys.argv[1]
 
-    all_files = sorted(f for f in SRC_DIR.glob('*.csv')
-                       if f.name.startswith(('视频库', '图文库', '自投')))
+    all_files = sorted(f for f in SRC_DIR.glob('*')
+                       if f.name.startswith(('视频库', '图文库', '自投', '素材数据')))
 
     # 分类：过审文件 vs 投放文件
     audit_files = [f for f in all_files if '过审' in f.name]
     invest_files = [f for f in all_files if '过审' not in f.name]
+
+    # xlsx 优先：同一账户同时有素材数据xlsx和视频/图文库CSV时，只用xlsx
+    # （2026-12-07 起自投账户切换新数据源；渠道账户暂不提供xlsx，继续走旧CSV）
+    xlsx_accounts = {get_account_id(f.name) for f in invest_files if f.suffix.lower() == '.xlsx'}
+    if xlsx_accounts:
+        invest_files = [f for f in invest_files
+                        if f.suffix.lower() == '.xlsx' or get_account_id(f.name) not in xlsx_accounts]
 
     # ── 合并投放数据 ──────────────────────────────────────────────
     if not invest_files:
@@ -79,8 +156,18 @@ def main():
 
     all_rows = []
     for f in invest_files:
-        mat_type   = '图文' if '图文库' in f.name else '视频'
         account_id = get_account_id(f.name)
+        if f.suffix.lower() == '.xlsx':
+            # 素材数据报表：按素材聚合、无数据素材不出现，未导出的列留空
+            rows = read_material_xlsx(f)
+            for mapped in rows:
+                mapped['账户id'] = '\t' + account_id if account_id else ''
+                for col in MASTER_FIELDS:
+                    if col not in mapped:
+                        mapped[col] = ''
+                all_rows.append(mapped)
+            continue
+        mat_type   = '图文' if '图文库' in f.name else '视频'
         with open(f, encoding='utf-8-sig') as fh:
             for row in csv.DictReader(fh):
                 mapped = {FIELD_MAP.get(k, k): v for k, v in row.items()}
@@ -103,6 +190,8 @@ def main():
     if audit_files:
         audit_rows = []
         for f in audit_files:
+            if f.suffix.lower() != '.csv':
+                continue
             account_id = get_account_id(f.name)
             with open(f, encoding='utf-8-sig') as fh:
                 for row in csv.DictReader(fh):
