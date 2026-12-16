@@ -224,7 +224,7 @@ def qianchuan_stats(rows):
 BILIBILI_AGENTS = {
     '3772984': '酱鱼', '4071240': '酱鱼', '4227513': '酱鱼',
     '4227514': '酱鱼', '4227515': '酱鱼', '4516413': '酱鱼',
-    '4514759': '酱鱼',
+    '4514759': '酱鱼', '4516409': '酱鱼',
     '4217725': '六月', '4109939': '六月', '4569704': '六月', '4100084': '六月',
     '4542870': '墨幸', '4541275': '墨幸', '4631746': '墨幸',
     '4631174': '墨幸', '4641480': '墨幸', '4641479': '墨幸',
@@ -237,7 +237,7 @@ def get_bili_agent(account_id):
 def load_bilibili(mmdd):
     path = DATA_DIR / f'【日报】创意报表- B站-{mmdd}.csv'
     if not path.exists():
-        return None, f"找不到文件: {path.name}"
+        return None, f"找不到文件: {path.name}", None
     with open(path, encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     raw = []

@@ -117,7 +117,7 @@ class ShimoClient:
              "-H", f"Authorization: Bearer {self.token}",
              "-H", "Content-Type: application/json",
              "-d", json.dumps(body)],
-            capture_output=True, text=True, timeout=65)
+            capture_output=True, text=True, timeout=130)
 
     def start(self):
         self.proc = subprocess.Popen(
@@ -348,19 +348,27 @@ def read_hourly_verified(client, sheet, cache, expect):
                 continue
             d = dt.strftime("%Y-%m-%d")
             sums[d] = sums.get(d, 0) + (fnum(r[cvcol]) if cvcol < len(r) else 0)
+        # 只对账「最新 7 天」：分时表首行是最新数据，脏读问题集中在新增区间；
+        # 历史区间已在上次通过对账并写入缓存，重算全量无意义。
+        # 仅比对最新7天，同时跳过「分日还没有（=0）而分时也=0」的无意义日期。
+        if not expect:
+            return header, rows
+        newest = max(expect)
+        window = [d for d in sorted(expect) if d >= (datetime.strptime(newest, "%Y-%m-%d") - timedelta(days=6)).strftime("%Y-%m-%d")]
+        # 分时数据回填延迟：分日表已有最新一天，但分时表还没覆盖到那天
+        # （sums 的最大日期 < 分日最大日期）。此时跳过校验，等下次增量补上。
+        if sums:
+            sums_newest = max(sums)
+            if sums_newest < newest:
+                print(f"[分时校验] {sheet} 分时数据回填延迟（分时最新 {sums_newest} < 分日最新 {newest}），跳过校验")
+                return header, rows
         bad = []
-        for d, s in sums.items():
-            e = expect.get(d)
-            if e is None:
-                if s > 0:
-                    bad.append((d, 0, s))
-                continue
+        for d in window:
+            e = expect.get(d, 0)
+            s = sums.get(d, 0)
             tol = max(2.0, e * 0.05)
             if abs(s - e) > tol:
                 bad.append((d, e, s))
-        for d, e in expect.items():
-            if d not in sums and e > 0:
-                bad.append((d, e, 0))
         if bad:
             print(f"[分时校验] {sheet} 与分日对账不符 {bad[:3]}，清缓存重读整表（第{attempt+1}次）")
             cache.pop(sheet, None)
